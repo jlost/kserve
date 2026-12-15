@@ -1,6 +1,8 @@
 name: xKS E2E Tests (KinD odh-xks)
 
 on:
+  push:
+    branches: [diag/vllm-cpu-2237]
   pull_request:
     branches: [master, release*]
     paths:
@@ -39,8 +41,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        istio-version: ["1.27.5", "1.28.3"]
-        enable-tls: [true, false]
+        istio-version: ["1.27.5"]
+        enable-tls: [true]
     name: test-odh-xks-kind (istio-${{ matrix.istio-version }}, tls-${{ matrix.enable-tls }})
     steps:
       - name: Checkout source
@@ -209,6 +211,12 @@ jobs:
           docker build -t kserve/opt-125m-modelcar:e2e -f /tmp/Dockerfile.modelcar /tmp/model-cache
           kind load docker-image kserve/opt-125m-modelcar:e2e --name kind
 
+      - name: Prepare process exit tracing
+        run: |
+          if ! command -v bpftrace >/dev/null; then
+            sudo apt-get -qq update && sudo apt-get -qq install -y bpftrace
+          fi
+
       - name: Run E2E tests
         # tls-true (mTLS) adds per-test overhead; the full suite rides right up to the
         # 90-min wall and times out on the final tls test. 120 gives headroom.
@@ -222,15 +230,37 @@ jobs:
           OPT_125M_MODEL_URI: "s3://example-models/facebook/opt-125m"
           OPT_125M_OCI_MODEL_URI: "oci://kserve/opt-125m-modelcar:e2e"
           STORAGE_INITIALIZER_IMAGE: "local/storage-initializer:dev"
+          PYTEST_ARGS: "llmisvc/test_llm_inference_service.py::test_llm_inference_service[cluster_cpu-cluster_single_node-router-managed-workload-single-cpu-model-fb-opt-125m]"
           INFERENCE_POOL_GROUP: ${{ matrix.istio-version == '1.27.5' && 'inference.networking.x-k8s.io' || 'inference.networking.k8s.io' }}
           ENABLE_LLM_INFERENCE_SERVICE_TLS: ${{ matrix.enable-tls }}
         run: |
+          date -u --iso-8601=seconds > "$RUNNER_TEMP/vllm-start"
+          lscpu | grep -E 'Architecture:|Model name:|Vendor ID:|CPU\(s\):|Flags:'
+          sudo bpftrace -B line -e '
+            tracepoint:sched:sched_process_exit
+            /pid == tid && ((curtask->exit_code & 127) != 0 || comm == "VLLM::EngineCor" || comm == "EngineCore")/
+            { time("%H:%M:%S "); printf("pid=%d name=%s signal=%d exit=%d\n", pid, comm, curtask->exit_code & 127, (curtask->exit_code >> 8) & 255); }
+          ' > "$RUNNER_TEMP/vllm-exits.log" 2>&1 &
+          tracer=$!
+          bash test/scripts/gh-actions/observe-vllm.sh > "$RUNNER_TEMP/vllm-observer.log" 2>&1 &
+          observer=$!
+          trap 'kill "$observer" 2>/dev/null || true; sudo kill -INT "$tracer" 2>/dev/null || true' EXIT
           export PYTEST_MAXFAIL=3
           MARKER="llminferenceservice and llmisvc_core and cluster_cpu and not auth and not custom_gateway and not tracing"
           if [ "${ENABLE_LLM_INFERENCE_SERVICE_TLS}" = "false" ]; then
             MARKER="${MARKER} and not llmd_simulator"
           fi
           ./test/scripts/gh-actions/run-e2e-tests.sh "${MARKER}" 0 "istio-gatewayapi-ext"
+
+      - name: Show memory and crash evidence from the test
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/vllm-start" ]]; then
+            cat "$RUNNER_TEMP/vllm-observer.log" || true
+            cat "$RUNNER_TEMP/vllm-exits.log" || true
+            sudo journalctl -k -b --since "$(cat "$RUNNER_TEMP/vllm-start")" --no-pager -o short-iso-precise |
+              grep -Ei 'out of memory|oom[-_ ]kill|killed process|segfault|invalid opcode|general protection|trap|bus error' || true
+          fi
 
       - name: Check system status
         if: always()

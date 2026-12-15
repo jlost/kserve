@@ -456,6 +456,7 @@ LLMINFERENCESERVICE_CONFIGS = {
                     "name": "main",
                     "image": VLLM_CPU_IMAGE,
                     "env": [
+                        {"name": "PYTHONFAULTHANDLER", "value": "1"},
                         {"name": "VLLM_LOGGING_LEVEL", "value": "DEBUG"},
                         {"name": "VLLM_CPU_KVCACHE_SPACE", "value": "1"},
                         {"name": "VLLM_ENABLE_V1_MULTIPROCESSING", "value": "0"},
