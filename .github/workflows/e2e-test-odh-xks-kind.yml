@@ -230,21 +230,34 @@ jobs:
           OPT_125M_MODEL_URI: "s3://example-models/facebook/opt-125m"
           OPT_125M_OCI_MODEL_URI: "oci://kserve/opt-125m-modelcar:e2e"
           STORAGE_INITIALIZER_IMAGE: "local/storage-initializer:dev"
-          PYTEST_ARGS: "llmisvc/test_llm_inference_service.py::test_llm_inference_service[cluster_cpu-cluster_single_node-router-managed-workload-single-cpu-model-fb-opt-125m]"
+          PYTEST_ARGS: "llmisvc/test_llm_inference_service.py::test_llm_inference_service[router-managed-workload-single-cpu-model-fb-opt-125m]"
           INFERENCE_POOL_GROUP: ${{ matrix.istio-version == '1.27.5' && 'inference.networking.x-k8s.io' || 'inference.networking.k8s.io' }}
           ENABLE_LLM_INFERENCE_SERVICE_TLS: ${{ matrix.enable-tls }}
         run: |
-          date -u --iso-8601=seconds > "$RUNNER_TEMP/vllm-start"
+          date +@%s > "$RUNNER_TEMP/vllm-start"
           lscpu | grep -E 'Architecture:|Model name:|Vendor ID:|CPU\(s\):|Flags:'
           sudo bpftrace -B line -e '
-            tracepoint:sched:sched_process_exit
-            /pid == tid && ((curtask->exit_code & 127) != 0 || comm == "VLLM::EngineCor" || comm == "EngineCore")/
-            { time("%H:%M:%S "); printf("pid=%d name=%s signal=%d exit=%d\n", pid, comm, curtask->exit_code & 127, (curtask->exit_code >> 8) & 255); }
+            tracepoint:signal:signal_generate
+            /args->sig == 4 || args->sig == 6 || args->sig == 7 || args->sig == 8 || args->sig == 9 || args->sig == 11 || args->sig == 15/
+            { time("%H:%M:%S "); printf("target_pid=%d target=%s signal=%d sender=%s\n", args->pid, str(args->comm), args->sig, comm); }
+            tracepoint:syscalls:sys_enter_exit_group
+            /comm == "VLLM::EngineCor" || comm == "EngineCore"/
+            { time("%H:%M:%S "); printf("pid=%d name=%s exit=%d\n", pid, comm, args->error_code); }
           ' > "$RUNNER_TEMP/vllm-exits.log" 2>&1 &
           tracer=$!
           bash test/scripts/gh-actions/observe-vllm.sh > "$RUNNER_TEMP/vllm-observer.log" 2>&1 &
           observer=$!
           trap 'kill "$observer" 2>/dev/null || true; sudo kill -INT "$tracer" 2>/dev/null || true' EXIT
+          # Check a signal to a disposable process before trusting the recorder.
+          for try in {1..10}; do
+            sleep 60 & sample=$!
+            sleep 1
+            kill -TERM "$sample"
+            wait "$sample" || true
+            sleep 1
+            if grep -q "target_pid=$sample .*signal=15" "$RUNNER_TEMP/vllm-exits.log"; then break; fi
+          done
+          grep -q "target_pid=$sample .*signal=15" "$RUNNER_TEMP/vllm-exits.log" || cat "$RUNNER_TEMP/vllm-exits.log"
           export PYTEST_MAXFAIL=3
           MARKER="llminferenceservice and llmisvc_core and cluster_cpu and not auth and not custom_gateway and not tracing"
           if [ "${ENABLE_LLM_INFERENCE_SERVICE_TLS}" = "false" ]; then
