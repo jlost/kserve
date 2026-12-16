@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import os
+import subprocess
 
 import pytest
 from pathlib import Path
@@ -196,6 +198,12 @@ def test_namespace(request):
         logger.info("Skipping deletion of namespace %s (SKIP_DELETION_ON_FAILURE)", ns)
         return
     delete_test_namespace(ns)
+    if os.getenv("COMPLETION_PATH"):
+        # Repeated invocations of the same selector derive the same namespace name.
+        subprocess.run(
+            ["kubectl", "wait", "--for=delete", f"namespace/{ns}", "--timeout=180s"],
+            check=True,
+        )
 
 
 @pytest.fixture
