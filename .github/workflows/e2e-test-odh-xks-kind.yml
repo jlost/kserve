@@ -1,18 +1,8 @@
 name: xKS E2E Tests (KinD odh-xks)
 
 on:
-  pull_request:
-    branches: [master, release*]
-    paths:
-      - "pkg/apis/**"
-      - "pkg/controller/**"
-      - "config/**"
-      - "test/e2e/llmisvc/**"
-      - "kserve-module/**"
-      - "!.github/**"
-      - "!docs/**"
-      - "!**.md"
-      - ".github/workflows/e2e-test-odh-xks-kind.yml"
+  push:
+    branches: [diag/xks-completion-803]
   workflow_dispatch:
 
 permissions: {}
@@ -39,8 +29,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        istio-version: ["1.27.5", "1.28.3"]
-        enable-tls: [true, false]
+        istio-version: ["1.27.5"]
+        enable-tls: [true]
     name: test-odh-xks-kind (istio-${{ matrix.istio-version }}, tls-${{ matrix.enable-tls }})
     steps:
       - name: Checkout source
@@ -209,13 +199,11 @@ jobs:
           docker build -t kserve/opt-125m-modelcar:e2e -f /tmp/Dockerfile.modelcar /tmp/model-cache
           kind load docker-image kserve/opt-125m-modelcar:e2e --name kind
 
-      - name: Run E2E tests
-        # tls-true (mTLS) adds per-test overhead; the full suite rides right up to the
-        # 90-min wall and times out on the final tls test. 120 gives headroom.
+      - name: Compare first completions on fresh workloads
         timeout-minutes: 120
         env:
           KSERVE_NAMESPACE: "opendatahub"
-          SKIP_DELETION_ON_FAILURE: "true"
+          SKIP_DELETION_ON_FAILURE: "false"
           TOKEN_AUDIENCES: "https://kubernetes.default.svc"
           GATEWAY_CLASS_NAME: "istio"
           RUN_AS_NON_ROOT: "false"
@@ -225,12 +213,38 @@ jobs:
           INFERENCE_POOL_GROUP: ${{ matrix.istio-version == '1.27.5' && 'inference.networking.x-k8s.io' || 'inference.networking.k8s.io' }}
           ENABLE_LLM_INFERENCE_SERVICE_TLS: ${{ matrix.enable-tls }}
         run: |
-          export PYTEST_MAXFAIL=3
-          MARKER="llminferenceservice and llmisvc_core and cluster_cpu and not auth and not custom_gateway and not tracing"
-          if [ "${ENABLE_LLM_INFERENCE_SERVICE_TLS}" = "false" ]; then
-            MARKER="${MARKER} and not llmd_simulator"
+          export PYTEST_ARGS='llmisvc/test_llm_inference_service.py::test_llm_inference_service[router-managed-workload-single-cpu-model-fb-opt-125m]'
+          root="$RUNNER_TEMP/comparison"
+          mkdir -p "$root"
+          lscpu | tee "$root/cpu.txt"
+          df -h / | tee "$root/disk.txt"
+          repo=docker.io/vllm/vllm-openai-cpu@sha256
+          old="$repo:a8257c201fd2f696c146615987be61579aa2052367b73c27bd3fb1ab8e90bd4b"
+          new="$repo:495c84fe30f3572b83a78100a1e8ba423dbb77fc532ecefebe114e6b77327bd9"
+          for img in "$old" "$new"; do
+            docker exec kind-control-plane crictl pull "$img"
+          done
+          failed=0
+          i=0
+          for pair in old:direct new:gateway old:gateway new:direct old:gateway new:direct old:direct new:gateway; do
+            i=$((i+1))
+            image=${pair%:*}
+            export VLLM_CPU_IMAGE="${!image}" COMPLETION_PATH="${pair#*:}" ARTIFACT_DIR="$root/$i-$image-${pair#*:}"
+            mkdir -p "$ARTIFACT_DIR"
+            if ! ./test/scripts/gh-actions/run-e2e-tests.sh '' 0 istio-gatewayapi-ext; then failed=1; fi
+          done
+          if grep -h '"outcome": "ReadTimeout"' "$root"/*/attempts.jsonl; then
+            echo '::error::Reproduced the 60-second client read timeout (see attempts.jsonl).'
+            failed=1
           fi
-          ./test/scripts/gh-actions/run-e2e-tests.sh "${MARKER}" 0 "istio-gatewayapi-ext"
+          exit "$failed"
+
+      - name: Save first completions and model logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: xks-first-completions
+          path: ${{ runner.temp }}/comparison
 
       - name: Check system status
         if: always()

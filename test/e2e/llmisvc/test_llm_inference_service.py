@@ -960,6 +960,15 @@ def test_llm_inference_service(test_case: TestCase):  # noqa: F811
             kserve_client, test_case.llm_service, test_case.wait_timeout
         )
         print(f"{prefix} Waiting for model response from {service_name}")
+        if os.getenv("COMPLETION_PATH"):
+            from .first_completion import compare
+
+            compare(
+                test_case.namespace,
+                get_llm_service_url(kserve_client, test_case.llm_service),
+                test_case.payload_formatter(test_case),
+            )
+            return
         wait_for_model_response(
             kserve_client,
             test_case,
